@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-stats`: Welford online moments, EWMA, Dunning's `TDigest` quantile sketch,
+//! information-theoretic divergences (JS, KL, TV, Chi-Square), and Wald's Sequential
+//! Probability Ratio Test (`Sprt`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use core::f64::consts::PI;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsError {
+    EmptyDistribution,
+    DimensionMismatch,
+    NegativeProbability,
+    ZeroTotalMass,
+    InvalidParameter,
+    CategoryOutOfBounds,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Welford's Online Moments + Chan's Parallel Merge
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct OnlineMoments {
+    count: u64,
+    mean: f64,
+    m2: f64,
+    sum: f64,
+    min: f64,
+    max: f64,
+}
+
+impl OnlineMoments {
+    pub fn new() -> OnlineMoments {
+        OnlineMoments {
+            count: 0,
+            mean: 0.0,
+            m2: 0.0,
+            sum: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+        }
+    }
+
+    pub fn push(&mut self, x: f64) {
+        if !x.is_finite() {
+            return;
+        }
+        self.count += 1;
+        self.sum += x;
+        if x < self.min {
+            self.min = x;
+        }
+        if x > self.max {
+            self.max = x;
+        }
+        let delta = x - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = x - self.mean;
+        self.m2 += delta * delta2;
+    }
+
+    pub fn merge(&mut self, other: &OnlineMoments) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = *other;
+            return;
+        }
+        let n_a = self.count as f64;
+        let n_b = other.count as f64;
+        let n = n_a + n_b;
+        let delta = other.mean - self.mean;
+        self.mean += delta * (n_b / n);
+        self.m2 += other.m2 + delta * delta * (n_a * n_b / n);
+        self.count += other.count;
+        self.sum += other.sum;
+        if other.min < self.min {
+            self.min = other.min;
+        }
+        if other.max > self.max {
+            self.max = other.max;
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn sum(&self) -> f64 {
+        self.sum
+    }
+
+    pub fn min(&self) -> Option<f64> {
+        if self.count == 0 { None } else { Some(self.min) }
+    }
+
+    pub fn max(&self) -> Option<f64> {
+        if self.count == 0 { None } else { Some(self.max) }
+    }
+
+    pub fn mean(&self) -> Option<f64> {
+        if self.count == 0 { None } else { Some(self.mean) }
+    }
+
+    pub fn variance_population(&self) -> Option<f64> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(self.m2 / (self.count as f64))
+        }
+    }
+
+    pub fn variance_sample(&self) -> Option<f64> {
+        if self.count < 2 {
+            None
+        } else {
+            Some(self.m2 / ((self.count - 1) as f64))
+        }
+    }
+
+    pub fn stddev_population(&self) -> Option<f64> {
+        self.variance_population().map(f64::sqrt)
+    }
+
+    pub fn stddev_sample(&self) -> Option<f64> {
+        self.variance_sample().map(f64::sqrt)
+    }
+}
+
+impl Default for OnlineMoments {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exponentially Weighted Moving Average (EWMA)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct Ewma {
+    alpha: f64,
+    current: Option<f64>,
+}
+
+impl Ewma {
+    pub fn new(alpha: f64) -> Result<Ewma, StatsError> {
+        if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+            return Err(StatsError::InvalidParameter);
+        }
+        Ok(Ewma {
+            alpha,
+            current: None,
+        })
+    }
+
+    pub fn from_half_life(steps: f64) -> Result<Ewma, StatsError> {
+        if !steps.is_finite() || steps <= 0.0 {
+            return Err(StatsError::InvalidParameter);
+        }
+        let alpha = 1.0 - (-core::f64::consts::LN_2 / steps).exp();
+        Ewma::new(alpha)
+    }
+
+    pub fn observe(&mut self, x: f64) -> f64 {
+        if !x.is_finite() {
+            return self.current.unwrap_or(0.0);
+        }
+        let next = match self.current {
+            None => x,
+            Some(prev) => self.alpha * x + (1.0 - self.alpha) * prev,
+        };
+        self.current = Some(next);
+        next
+    }
+
+    pub fn value(&self) -> Option<f64> {
+        self.current
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Dunning's T-Digest Streaming Quantile Sketch (k1 arcsin scale)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Centroid {
+    mean: f64,
+    weight: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct TDigest {
+    compression: f64,
+    max_buffer: usize,
+    centroids: Vec<Centroid>,
+    buffer: Vec<Centroid>,
+    total_weight: f64,
+    min: f64,
+    max: f64,
+}
+
+impl TDigest {
+    pub fn new(compression: f64) -> TDigest {
+        let comp = if compression.is_finite() && compression >= 10.0 {
+            compression
+        } else {
+            100.0
+        };
+        let max_buf = (comp as usize).saturating_mul(5).max(128);
+        TDigest {
+            compression: comp,
+            max_buffer: max_buf,
+            centroids: Vec::with_capacity(comp as usize * 2),
+            buffer: Vec::with_capacity(max_buf),
+            total_weight: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+        }
+    }
+
+    pub fn observe(&mut self, x: f64) {
+        self.observe_weighted(x, 1.0);
+    }
+
+    pub fn observe_weighted(&mut self, x: f64, weight: f64) {
+        if !x.is_finite() || !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        if x < self.min {
+            self.min = x;
+        }
+        if x > self.max {
+            self.max = x;
+        }
+        self.buffer.push(Centroid { mean: x, weight });
+        if self.buffer.len() >= self.max_buffer {
+            self.compress();
+        }
+    }
+
+    pub fn merge(&mut self, other: &TDigest) {
+        for c in &other.centroids {
+            self.observe_weighted(c.mean, c.weight);
+        }
+        for c in &other.buffer {
+            self.observe_weighted(c.mean, c.weight);
+        }
+        self.compress();
+    }
+
+    pub fn count(&self) -> f64 {
+        let buf_w: f64 = self.buffer.iter().map(|c| c.weight).sum();
+        self.total_weight + buf_w
+    }
+
+    fn k1(&self, q: f64) -> f64 {
+        let clamped = q.clamp(0.0, 1.0);
+        (self.compression / (2.0 * PI)) * (2.0 * clamped - 1.0).asin()
+    }
+
+    fn k1_inv(&self, k: f64) -> f64 {
+        let x = ((2.0 * PI * k) / self.compression).clamp(-PI / 2.0, PI / 2.0);
+        (x.sin() + 1.0) * 0.5
+    }
+
+    pub fn compress(&mut self) {
+        if self.buffer.is_empty() {
+            return;
+        }
+        let mut all = Vec::with_capacity(self.centroids.len() + self.buffer.len());
+        all.append(&mut self.centroids);
+        all.append(&mut self.buffer);
+        all.sort_by(|a, b| a.mean.total_cmp(&b.mean));
+
+        let total: f64 = all.iter().map(|c| c.weight).sum();
+        self.total_weight = total;
+        if total <= 0.0 || all.is_empty() {
+            return;
+        }
+
+        let mut merged = Vec::with_capacity((self.compression as usize) * 2);
+        let mut cur = all[0];
+        let mut weight_so_far = 0.0;
+        let mut q_limit = self.k1_inv(self.k1(0.0) + 1.0);
+
+        for item in all.into_iter().skip(1) {
+            let proposed = cur.weight + item.weight;
+            let q_next = (weight_so_far + proposed) / total;
+            if q_next <= q_limit {
+                cur.mean += (item.mean - cur.mean) * (item.weight / proposed);
+                cur.weight = proposed;
+            } else {
+                merged.push(cur);
+                weight_so_far += cur.weight;
+                let q0 = weight_so_far / total;
+                q_limit = self.k1_inv(self.k1(q0) + 1.0);
+                cur = item;
+            }
+        }
+        merged.push(cur);
+        self.centroids = merged;
+    }
+
+    pub fn quantile(&mut self, q: f64) -> Option<f64> {
+        if !q.is_finite() {
+            return None;
+        }
+        self.compress();
+        if self.centroids.is_empty() || self.total_weight <= 0.0 {
+            return None;
+        }
+        let q = q.clamp(0.0, 1.0);
+        if self.centroids.len() == 1 {
+            return Some(self.centroids[0].mean);
+        }
+        if q <= 0.0 {
+            return Some(self.min);
+        }
+        if q >= 1.0 {
+            return Some(self.max);
+        }
+
+        let index = q * self.total_weight;
+        let first = self.centroids[0];
+        if index < first.weight * 0.5 {
+            return Some(
+                self.min + (index / (first.weight * 0.5)) * (first.mean - self.min),
+            );
+        }
+
+        let last = self.centroids[self.centroids.len() - 1];
+        if index > self.total_weight - last.weight * 0.5 {
+            let rem = self.total_weight - index;
+            return Some(self.max - (rem / (last.weight * 0.5)) * (self.max - last.mean));
+        }
+
+        let mut cumulative = first.weight * 0.5;
+        let mut i = 0;
+        while i + 1 < self.centroids.len() {
+            let left = self.centroids[i];
+            let right = self.centroids[i + 1];
+            let dw = (left.weight + right.weight) * 0.5;
+            if cumulative + dw >= index {
+                let frac = if dw > 0.0 {
+                    (index - cumulative) / dw
+                } else {
+                    0.5
+                };
+                return Some(left.mean + frac * (right.mean - left.mean));
+            }
+            cumulative += dw;
+            i += 1;
+        }
+        Some(last.mean)
+    }
+
+    pub fn p50(&mut self) -> Option<f64> {
+        self.quantile(0.50)
+    }
+
+    pub fn p90(&mut self) -> Option<f64> {
+        self.quantile(0.90)
+    }
+
+    pub fn p95(&mut self) -> Option<f64> {
+        self.quantile(0.95)
+    }
+
+    pub fn p99(&mut self) -> Option<f64> {
+        self.quantile(0.99)
+    }
+
+    pub fn cdf(&mut self, x: f64) -> Option<f64> {
+        if !x.is_finite() {
+            return None;
+        }
+        self.compress();
+        if self.centroids.is_empty() || self.total_weight <= 0.0 {
+            return None;
+        }
+        if x <= self.min {
+            return Some(0.0);
+        }
+        if x >= self.max {
+            return Some(1.0);
+        }
+        if self.centroids.len() == 1 {
+            return Some(0.5);
+        }
+
+        let first = self.centroids[0];
+        if x < first.mean {
+            let span = (first.mean - self.min).max(1e-12);
+            return Some(((x - self.min) / span) * (first.weight * 0.5 / self.total_weight));
+        }
+        let last = self.centroids[self.centroids.len() - 1];
+        if x > last.mean {
+            let span = (self.max - last.mean).max(1e-12);
+            let tail_mass = last.weight * 0.5 / self.total_weight;
+            return Some(1.0 - ((self.max - x) / span) * tail_mass);
+        }
+
+        let mut cumulative = first.weight * 0.5;
+        let mut i = 0;
+        while i + 1 < self.centroids.len() {
+            let left = self.centroids[i];
+            let right = self.centroids[i + 1];
+            let dw = (left.weight + right.weight) * 0.5;
+            if x <= right.mean {
+                let frac = if (right.mean - left.mean).abs() > 1e-12 {
+                    (x - left.mean) / (right.mean - left.mean)
+                } else {
+                    0.5
+                };
+                return Some(((cumulative + frac * dw) / self.total_weight).clamp(0.0, 1.0));
+            }
+            cumulative += dw;
+            i += 1;
+        }
+        Some(1.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Information-Theoretic Divergences & Goodness-of-Fit
+// ---------------------------------------------------------------------------
+
+fn normalize_distribution(raw: &[f64]) -> Result<Vec<f64>, StatsError> {
+    if raw.is_empty() {
+        return Err(StatsError::EmptyDistribution);
+    }
+    let mut sum = 0.0;
+    for &v in raw {
+        if !v.is_finite() || v < 0.0 {
+            return Err(StatsError::NegativeProbability);
+        }
+        sum += v;
+    }
+    if sum <= 0.0 {
+        return Err(StatsError::ZeroTotalMass);
+    }
+    Ok(raw.iter().map(|&v| v / sum).collect())
+}
+
+/// Smoothed Kullback-Leibler divergence `D_KL(P || Q)` in nats (`epsilon` additive floor, e.g. `1e-12`).
+pub fn kl_divergence(p_raw: &[f64], q_raw: &[f64], epsilon: f64) -> Result<f64, StatsError> {
+    if p_raw.len() != q_raw.len() {
+        return Err(StatsError::DimensionMismatch);
+    }
+    if !epsilon.is_finite() || epsilon <= 0.0 {
+        return Err(StatsError::InvalidParameter);
+    }
+    let p = normalize_distribution(p_raw)?;
+    let q = normalize_distribution(q_raw)?;
+    let k = p.len() as f64;
+    let mut kl = 0.0;
+    for i in 0..p.len() {
+        let pi = (p[i] + epsilon) / (1.0 + k * epsilon);
+        let qi = (q[i] + epsilon) / (1.0 + k * epsilon);
+        kl += pi * (pi / qi).ln();
+    }
+    Ok(kl.max(0.0))
+}
+
+/// Normalized symmetric Jensen-Shannon divergence `JSD(P || Q)` in `[0.0, 1.0]` (base-2 logarithm).
+pub fn js_divergence(p_raw: &[f64], q_raw: &[f64]) -> Result<f64, StatsError> {
+    if p_raw.len() != q_raw.len() {
+        return Err(StatsError::DimensionMismatch);
+    }
+    let p = normalize_distribution(p_raw)?;
+    let q = normalize_distribution(q_raw)?;
+    let mut js = 0.0;
+    for i in 0..p.len() {
+        let m = 0.5 * (p[i] + q[i]);
+        if p[i] > 0.0 && m > 0.0 {
+            js += 0.5 * p[i] * (p[i] / m).log2();
+        }
+        if q[i] > 0.0 && m > 0.0 {
+            js += 0.5 * q[i] * (q[i] / m).log2();
+        }
+    }
+    Ok(js.clamp(0.0, 1.0))
+}
+
+/// Metric Jensen-Shannon distance `sqrt(JSD(P || Q))` in `[0.0, 1.0]`.
+pub fn js_distance(p_raw: &[f64], q_raw: &[f64]) -> Result<f64, StatsError> {
+    Ok(js_divergence(p_raw, q_raw)?.sqrt())
+}
+
+/// Total Variation distance `0.5 * sum_i |P_i - Q_i|` in `[0.0, 1.0]`.
+pub fn total_variation_distance(p_raw: &[f64], q_raw: &[f64]) -> Result<f64, StatsError> {
+    if p_raw.len() != q_raw.len() {
+        return Err(StatsError::DimensionMismatch);
+    }
+    let p = normalize_distribution(p_raw)?;
+    let q = normalize_distribution(q_raw)?;
+    let sum_abs: f64 = p.iter().zip(q.iter()).map(|(a, b)| (a - b).abs()).sum();
+    Ok((0.5 * sum_abs).clamp(0.0, 1.0))
+}
+
+/// Pearson's Chi-Square goodness-of-fit statistic `\sum_i (O_i - E_i)^2 / E_i`.
+pub fn chi_square_statistic(
+    observed_counts: &[u64],
+    expected_probs_raw: &[f64],
+) -> Result<f64, StatsError> {
+    if observed_counts.len() != expected_probs_raw.len() {
+        return Err(StatsError::DimensionMismatch);
+    }
+    let total_obs: u64 = observed_counts.iter().copied().sum();
+    if total_obs == 0 {
+        return Err(StatsError::ZeroTotalMass);
+    }
+    let probs = normalize_distribution(expected_probs_raw)?;
+    let n = total_obs as f64;
+    let mut chi2 = 0.0;
+    for i in 0..observed_counts.len() {
+        let expected = (probs[i] * n).max(1e-9);
+        let diff = (observed_counts[i] as f64) - expected;
+        chi2 += (diff * diff) / expected;
+    }
+    Ok(chi2)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Wald's Sequential Probability Ratio Test (SPRT)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SprtDecision {
+    /// Null hypothesis `H0` accepted (`LLR <= ln(beta / (1 - alpha))`).
+    AcceptH0,
+    /// Alternative hypothesis `H1` accepted (`LLR >= ln((1 - beta) / alpha)`).
+    AcceptH1,
+    /// Evidence inconclusive so far; collect another observation.
+    Continue,
+}
+
+/// Wald's Sequential Probability Ratio Test over categorical / multinomial or Bernoulli outcomes.
+#[derive(Clone, Debug)]
+pub struct Sprt {
+    log_ratios: Vec<f64>,
+    lower_bound: f64,
+    upper_bound: f64,
+    llr: f64,
+    observations: u64,
+}
+
+impl Sprt {
+    /// Constructs a categorical SPRT testing `H0: X ~ p0` against `H1: X ~ p1`
+    /// with Type-I error bound `alpha` and Type-II error bound `beta` (`0 < alpha, beta < 0.5`).
+    pub fn new_categorical(
+        p0_raw: &[f64],
+        p1_raw: &[f64],
+        alpha: f64,
+        beta: f64,
+        smoothing_eps: f64,
+    ) -> Result<Sprt, StatsError> {
+        if p0_raw.len() != p1_raw.len() {
+            return Err(StatsError::DimensionMismatch);
+        }
+        if !alpha.is_finite()
+            || !beta.is_finite()
+            || alpha <= 0.0
+            || alpha >= 0.5
+            || beta <= 0.0
+            || beta >= 0.5
+            || !smoothing_eps.is_finite()
+            || smoothing_eps <= 0.0
+        {
+            return Err(StatsError::InvalidParameter);
+        }
+        let p0 = normalize_distribution(p0_raw)?;
+        let p1 = normalize_distribution(p1_raw)?;
+        let k = p0.len() as f64;
+        let mut log_ratios = Vec::with_capacity(p0.len());
+        for i in 0..p0.len() {
+            let s0 = (p0[i] + smoothing_eps) / (1.0 + k * smoothing_eps);
+            let s1 = (p1[i] + smoothing_eps) / (1.0 + k * smoothing_eps);
+            log_ratios.push((s1 / s0).ln());
+        }
+
+        let lower_bound = (beta / (1.0 - alpha)).ln();
+        let upper_bound = ((1.0 - beta) / alpha).ln();
+        Ok(Sprt {
+            log_ratios,
+            lower_bound,
+            upper_bound,
+            llr: 0.0,
+            observations: 0,
+        })
+    }
+
+    /// Constructs a Bernoulli SPRT testing defect/mismatch probability `H0: p = p0` vs `H1: p = p1`.
+    /// Category `0` = normal (`false`), Category `1` = mismatch/anomaly (`true`).
+    pub fn new_bernoulli(p0: f64, p1: f64, alpha: f64, beta: f64) -> Result<Sprt, StatsError> {
+        if !p0.is_finite()
+            || !p1.is_finite()
+            || p0 <= 0.0
+            || p0 >= 1.0
+            || p1 <= 0.0
+            || p1 >= 1.0
+            || (p1 - p0).abs() < 1e-12
+        {
+            return Err(StatsError::InvalidParameter);
+        }
+        Sprt::new_categorical(&[1.0 - p0, p0], &[1.0 - p1, p1], alpha, beta, 1e-12)
+    }
+
+    pub fn observe_category(&mut self, category: usize) -> Result<SprtDecision, StatsError> {
+        if category >= self.log_ratios.len() {
+            return Err(StatsError::CategoryOutOfBounds);
+        }
+        self.llr += self.log_ratios[category];
+        self.observations += 1;
+        Ok(self.decision())
+    }
+
+    pub fn observe_bernoulli(&mut self, event: bool) -> Result<SprtDecision, StatsError> {
+        self.observe_category(if event { 1 } else { 0 })
+    }
+
+    /// Directly accumulates an external log-likelihood ratio increment `ln(L(x | H1) / L(x | H0))`.
+    pub fn observe_llr_delta(&mut self, delta: f64) -> SprtDecision {
+        if delta.is_finite() {
+            self.llr += delta;
+            self.observations += 1;
+        }
+        self.decision()
+    }
+
+    pub fn decision(&self) -> SprtDecision {
+        if self.llr >= self.upper_bound {
+            SprtDecision::AcceptH1
+        } else if self.llr <= self.lower_bound {
+            SprtDecision::AcceptH0
+        } else {
+            SprtDecision::Continue
+        }
+    }
+
+    pub fn log_likelihood_ratio(&self) -> f64 {
+        self.llr
+    }
+
+    pub fn observations(&self) -> u64 {
+        self.observations
+    }
+
+    pub fn lower_bound(&self) -> f64 {
+        self.lower_bound
+    }
+
+    pub fn upper_bound(&self) -> f64 {
+        self.upper_bound
+    }
+
+    pub fn reset(&mut self) {
+        self.llr = 0.0;
+        self.observations = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Ewma, OnlineMoments, Sprt, SprtDecision, TDigest, chi_square_statistic, js_divergence,
+        kl_divergence, total_variation_distance,
+    };
+
+    #[test]
+    fn welford_moments_and_chan_parallel_merge_match_exact() {
+        let mut a = OnlineMoments::new();
+        let mut b = OnlineMoments::new();
+        let mut full = OnlineMoments::new();
+        for i in 1..=100 {
+            let x = i as f64;
+            full.push(x);
+            if i <= 40 {
+                a.push(x);
+            } else {
+                b.push(x);
+            }
+        }
+        a.merge(&b);
+        assert_eq!(a.count(), 100);
+        assert!((a.mean().unwrap() - 50.5).abs() < 1e-12);
+        assert!((a.variance_sample().unwrap() - full.variance_sample().unwrap()).abs() < 1e-9);
+
+        let mut ewma = Ewma::new(0.5).unwrap();
+        assert_eq!(ewma.observe(10.0), 10.0);
+        assert_eq!(ewma.observe(20.0), 15.0);
+    }
+
+    #[test]
+    fn tdigest_accurately_estimates_p50_p95_p99_over_uniform_stream() {
+        let mut td = TDigest::new(100.0);
+        for i in 1..=10_000 {
+            td.observe(i as f64);
+        }
+        let p50 = td.p50().unwrap();
+        let p95 = td.p95().unwrap();
+        let p99 = td.p99().unwrap();
+        assert!((p50 - 5000.0).abs() < 60.0, "p50={}", p50);
+        assert!((p95 - 9500.0).abs() < 40.0, "p95={}", p95);
+        assert!((p99 - 9900.0).abs() < 20.0, "p99={}", p99);
+        assert!((td.cdf(5000.0).unwrap() - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn divergences_and_wald_sprt_distinguish_baseline_vs_substituted_distribution() {
+        let p_ref = [0.70, 0.20, 0.08, 0.02];
+        let p_sub = [0.15, 0.25, 0.35, 0.25];
+
+        assert!(js_divergence(&p_ref, &p_ref).unwrap() < 1e-12);
+        let jsd = js_divergence(&p_ref, &p_sub).unwrap();
+        assert!(jsd > 0.25 && jsd <= 1.0);
+        assert!(kl_divergence(&p_ref, &p_sub, 1e-9).unwrap() > 0.5);
+        assert!((total_variation_distance(&p_ref, &p_sub).unwrap() - 0.55).abs() < 1e-9);
+        assert!(chi_square_statistic(&[700, 200, 80, 20], &p_ref).unwrap() < 1e-6);
+
+        // Under H0 draws ([7, 2, 1, 0] proportions), SPRT accepts H0 quickly:
+        let mut sprt_h0 = Sprt::new_categorical(&p_ref, &p_sub, 0.01, 0.01, 1e-6).unwrap();
+        let h0_cycle = [0, 0, 0, 0, 0, 0, 0, 1, 1, 2];
+        let mut dec0 = SprtDecision::Continue;
+        for step in 0..50 {
+            dec0 = sprt_h0.observe_category(h0_cycle[step % h0_cycle.len()]).unwrap();
+            if dec0 != SprtDecision::Continue {
+                break;
+            }
+        }
+        assert_eq!(dec0, SprtDecision::AcceptH0);
+
+        // Under H1 draws ([1, 3, 3, 3] proportions), SPRT accepts H1 quickly:
+        let mut sprt_h1 = Sprt::new_categorical(&p_ref, &p_sub, 0.01, 0.01, 1e-6).unwrap();
+        let h1_cycle = [3, 2, 3, 1, 2, 3, 2, 1, 0, 1];
+        let mut dec1 = SprtDecision::Continue;
+        for step in 0..50 {
+            dec1 = sprt_h1.observe_category(h1_cycle[step % h1_cycle.len()]).unwrap();
+            if dec1 != SprtDecision::Continue {
+                break;
+            }
+        }
+        assert_eq!(dec1, SprtDecision::AcceptH1);
+    }
+}
